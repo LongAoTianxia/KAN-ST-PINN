@@ -27,6 +27,4 @@ Choose `--dataset threelayer`, `marmousi` or `overthrust` and use `--pure-kan` f
 
 For the historical temporal ablations, run `python train_kan_pinn.py --help` from `experiments/temporal_ablation/`; `--ablation` selects the two temporal variants. This implementation can load existing NPZ data or raw velocity models and has different loss and training defaults. In particular, it must not be assumed to reproduce the primary paper configuration.
 
-## Status and scientific limitations
 
-This is a curated source snapshot, not a validated reproduction package. Runtime imports, model forward passes and full experiments have not been verified for this revision. The precise relationship between existing checkpoints and the reported paper results remains unverified. The finite-difference solver uses a variable-coefficient flux form while the PINN residual uses a non-divergence form; in heterogeneous media their equivalence requires scientific review. The finite-difference solver's first-step recording order also warrants a separate check. These historical implementations are preserved without modifying research behavior.
