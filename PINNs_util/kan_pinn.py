@@ -225,15 +225,7 @@ class KANPinn(nn.Module):
 # =======
 
 class KANSTPinn(nn.Module):
-    """
-    KAN-ST-PINN: 空间KAN编码 + BiLSTM时序 + 交叉注意力融合
-    
-    temporal_mode:
-        - "bilstm_attention": KAN + BiLSTM + cross-attention
-        - "bilstm_no_attention": KAN + BiLSTM, last pooling + fusion projection
-        - "attention_no_bilstm": KAN + temporal token MLP + cross-attention
-
-    """
+    """KAN-ST-PINN: 空间KAN编码 + BiLSTM时序 + 交叉注意力融合"""
 
     def __init__(
         self,
@@ -248,29 +240,12 @@ class KANSTPinn(nn.Module):
         num_heads: int = 4,
         n_attn_layers: int = 2,
         dropout: float = 0.0,
-        temporal_mode: str = "bilstm_attention",
     ):
         super().__init__()
-
-        allowed_modes = {
-            "bilstm_attention",
-            "bilstm_no_attention",
-            "attention_no_bilstm",
-        }
-        if temporal_mode not in allowed_modes:
-            raise ValueError(
-                f"Unknown temporal_mode={temporal_mode!r}. "
-                f"Expected one of {sorted(allowed_modes)}."
-            )
-        
         self.d_model = d_model
         self.seq_len = seq_len
         self.dt_hist = dt_hist
         self.n_fourier = n_fourier
-        self.temporal_mode = temporal_mode
-        self.use_lstm = temporal_mode in {"bilstm_attention", "bilstm_no_attention"}
-        self.use_attention = temporal_mode in {"bilstm_attention", "attention_no_bilstm"}
-
 
         self.pi = torch.acos(torch.zeros(1)).item() * 2
 
@@ -283,7 +258,6 @@ class KANSTPinn(nn.Module):
         self.b_spatial = nn.Parameter(torch.zeros(1, n_fourier))
         self.B_temporal = nn.Parameter(torch.randn(1, n_fourier) * 2.0)
         self.b_temporal = nn.Parameter(torch.zeros(1, n_fourier))
-        
         spatial_in_dim = 2 * n_fourier + 2   # sin + cos + raw (x,y)
         temporal_in_dim = 2 * n_fourier + 1   # sin + cos + raw t
 
@@ -310,51 +284,33 @@ class KANSTPinn(nn.Module):
         self.temporal_embed = nn.Linear(temporal_in_dim, d_model)
         self.temporal_pos_emb = nn.Parameter(torch.randn(1, seq_len, d_model) * 0.02)
 
-        if self.use_lstm:
-            self.temporal_lstm = nn.LSTM(
-                input_size=d_model,
-                hidden_size=d_model // 2,
-                num_layers=lstm_layers,
-                batch_first=True,
-                bidirectional=True,
-                dropout=dropout if lstm_layers > 1 else 0.0,
-            )
-            self.lstm_proj = nn.Linear(d_model, d_model)
-        else:
-            # Attention-only ablation: keep temporal tokens, 用轻量级MLP替代BiLSTM 
-            self.temporal_token_proj = nn.Sequential(
-                nn.Linear(d_model, d_model),
-                nn.GELU(),
-                nn.LayerNorm(d_model),
-            )
-
+        self.temporal_lstm = nn.LSTM(
+            input_size=d_model,
+            hidden_size=d_model // 2,
+            num_layers=lstm_layers,
+            batch_first=True,
+            bidirectional=True,
+            dropout=dropout if lstm_layers > 1 else 0.0,
+        )
+        self.lstm_proj = nn.Linear(d_model, d_model)
 
         # [D] 交叉注意力
-        if self.use_attention:
-            self.attn_layers = nn.ModuleList()
-            self.attn_norms = nn.ModuleList()
-            self.ffn_layers = nn.ModuleList()
-            self.ffn_norms = nn.ModuleList()
-            for _ in range(n_attn_layers):
-                self.attn_layers.append(nn.MultiheadAttention(
-                    embed_dim=d_model, num_heads=num_heads,
-                    dropout=dropout, batch_first=True,
-                ))
-                self.attn_norms.append(nn.LayerNorm(d_model))
-                self.ffn_layers.append(nn.Sequential(
-                    nn.Linear(d_model, d_model * 2),
-                    nn.GELU(),
-                    nn.Linear(d_model * 2, d_model),
-                ))
-                self.ffn_norms.append(nn.LayerNorm(d_model))
-        else:
-            # 非 attention 的时间聚合与融合层
-            self.temporal_pool = "last"  # 用历史窗口预测当前时刻
-            self.fusion_proj = nn.Sequential(
-                nn.Linear(d_model * 2, d_model),
+        self.attn_layers = nn.ModuleList()
+        self.attn_norms = nn.ModuleList()
+        self.ffn_layers = nn.ModuleList()
+        self.ffn_norms = nn.ModuleList()
+        for _ in range(n_attn_layers):
+            self.attn_layers.append(nn.MultiheadAttention(
+                embed_dim=d_model, num_heads=num_heads,
+                dropout=dropout, batch_first=True,
+            ))
+            self.attn_norms.append(nn.LayerNorm(d_model))
+            self.ffn_layers.append(nn.Sequential(
+                nn.Linear(d_model, d_model * 2),
                 nn.GELU(),
-                nn.LayerNorm(d_model),
-            )
+                nn.Linear(d_model * 2, d_model),
+            ))
+            self.ffn_norms.append(nn.LayerNorm(d_model))
 
         # [E] KAN输出头
         self.head_kan = KANLayer(
@@ -380,121 +336,57 @@ class KANSTPinn(nn.Module):
         t_seq = t.unsqueeze(1) + self.time_offsets
         return torch.clamp(t_seq, min=0.0)
 
-    def _encode_spatial(self, r_s):
-        # 空间傅里叶特征 + 空间KAN编码
-        proj_s = r_s @ self.B_spatial + self.b_spatial
-        phi_s = torch.cat([
-            torch.sin(2 * self.pi * proj_s),
-            torch.cos(2 * self.pi * proj_s),
-            r_s,
-        ], dim=-1)
-
-        s_feat = phi_s
-        for kan, norm in zip(self.spatial_kan_layers, self.spatial_norms):
-            s_feat = norm(kan(s_feat))
-
-        return s_feat
-
-    def _encode_temporal_tokens(self, t):
-        # 时间傅里叶特征 + BiLSTM时序
-        B = t.shape[0]
-
-        t_seq = self._build_time_window(t)
-        t_flat = t_seq.reshape(B * self.seq_len, 1)
-
-        proj_t = t_flat @ self.B_temporal + self.b_temporal
-        phi_t_flat = torch.cat([
-            torch.sin(2 * self.pi * proj_t),
-            torch.cos(2 * self.pi * proj_t),
-            t_flat,
-        ], dim=-1)
-        phi_t = phi_t_flat.reshape(B, self.seq_len, -1)
-        phi_t_2d = phi_t.reshape(B * self.seq_len, -1)
-        X_t_flat = self.temporal_embed(phi_t_2d)
-        X_t = X_t_flat.reshape(B, self.seq_len, self.d_model)
-        X_t = X_t + self.temporal_pos_emb
-
-        if self.use_lstm:
-            H, _ = self.temporal_lstm(X_t)
-            t_tokens = self.lstm_proj(H)
-        else:
-            t_tokens = self.temporal_token_proj(X_t)
-
-        return t_tokens
-
-    def _cross_attention_fusion(self, s_feat, t_tokens, return_attention=False):
-        q = s_feat.unsqueeze(1)  # [B, 1, d_model]
-        attn_maps = []
-
-        for attn_layer, attn_norm, ffn, ffn_norm in zip(
-            self.attn_layers,
-            self.attn_norms,
-            self.ffn_layers,
-            self.ffn_norms,
-        ):
-            attn_out, attn_w = attn_layer(
-                q, t_tokens, t_tokens,
-                need_weights=return_attention,
-                average_attn_weights=False,
-            )
-            if return_attention:
-                attn_maps.append(attn_w.squeeze(2))  # [B, num_heads, seq_len]
-            q = attn_norm(q + attn_out)
-
-            ffn_out = ffn(q)
-            q = ffn_norm(q + ffn_out)
-
-        fused = q.squeeze(1)  # [B, d_model]
-
-        if return_attention:
-            return fused, torch.stack(attn_maps, dim=1)  # [B, n_layers, num_heads, seq_len]
-        return fused
-
-    def _pooling_fusion(self, s_feat, t_tokens):
-        if self.temporal_pool == "last":
-            t_feat = t_tokens[:, -1, :]
-        elif self.temporal_pool == "mean":
-            t_feat = t_tokens.mean(dim=1)
-        else:
-            raise ValueError(f"Unknown temporal_pool={self.temporal_pool!r}")
-
-        return self.fusion_proj(torch.cat([s_feat, t_feat], dim=-1))
-
-    def forward(self, r: torch.Tensor, return_attention: bool = False) -> torch.Tensor:
+    def forward(self, r: torch.Tensor) -> torch.Tensor:
         """
         Args:  r: [B, 3] (x, y, t)
         Returns: out: [B, 1]
         """
+        B = r.shape[0]
         r_s = r[:, :2]
         t = r[:, 2:3]
-        
-        # [A] 空间傅里叶特征 + KAN编码
-        s_feat = self._encode_spatial(r_s)
-        
-        # [B] 时间傅里叶特征 + BiLSTM时序/轻量级MLP
-        t_tokens = self._encode_temporal_tokens(t)
 
-        # [C] 交叉注意力/池化融合
-        if self.use_attention:
-            if return_attention:
-                fused, attn_maps = self._cross_attention_fusion(
-                    s_feat, t_tokens, return_attention=True
-                )
-            else:
-                fused = self._cross_attention_fusion(s_feat, t_tokens)
-                attn_maps = None
-        else:
-            fused = self._pooling_fusion(s_feat, t_tokens)
-            attn_maps = None
-        
-        # [D] KAN输出头
+        # [A] 傅里叶特征
+        proj_s = r_s @ self.B_spatial + self.b_spatial
+        phi_s = torch.cat([torch.sin(2 * self.pi * proj_s),
+                           torch.cos(2 * self.pi * proj_s),
+                           r_s], dim=-1)
+
+        t_seq = self._build_time_window(t)
+        t_flat = t_seq.reshape(B * self.seq_len, 1)
+        proj_t = t_flat @ self.B_temporal + self.b_temporal
+        phi_t_flat = torch.cat([torch.sin(2 * self.pi * proj_t),
+                                torch.cos(2 * self.pi * proj_t),
+                                t_flat], dim=-1)
+        phi_t = phi_t_flat.reshape(B, self.seq_len, -1)
+
+        # [B] 空间KAN编码
+        s_feat = phi_s
+        for kan, norm in zip(self.spatial_kan_layers, self.spatial_norms):
+            s_feat = norm(kan(s_feat))
+
+        # [C] BiLSTM时序
+        phi_t_2d = phi_t.reshape(B * self.seq_len, -1)
+        X_t_flat = self.temporal_embed(phi_t_2d)
+        X_t = X_t_flat.reshape(B, self.seq_len, self.d_model)
+        X_t = X_t + self.temporal_pos_emb
+        H, _ = self.temporal_lstm(X_t)
+        t_tokens = self.lstm_proj(H)
+
+        # [D] 交叉注意力
+        q = s_feat.unsqueeze(1)  # [B, 1, d_model]
+        for attn_layer, attn_norm, ffn, ffn_norm in zip(
+            self.attn_layers, self.attn_norms,
+            self.ffn_layers, self.ffn_norms
+        ):
+            attn_out, _ = attn_layer(q, t_tokens, t_tokens)
+            q = attn_norm(q + attn_out)
+            ffn_out = ffn(q)
+            q = ffn_norm(q + ffn_out)
+        fused = q.squeeze(1)  # [B, d_model]
+
+        # [E] KAN输出头
         h = self.head_norm(self.head_kan(fused))
         out = self.head_out(h)
-        if return_attention:
-            return out, {
-                "attention": attn_maps,
-                "time_offsets": self.time_offsets.squeeze(0).squeeze(-1),
-            }
         return out
 
     def count_parameters(self):
@@ -504,9 +396,7 @@ class KANSTPinn(nn.Module):
         fourier_params = 0
         lstm_params = 0
         attn_params = 0
-        fusion_params = 0
         other_params = 0
-
         for name, p in self.named_parameters():
             n = p.numel()
             if 'spline' in name or 'base_weight' in name or 'spline_scaler' in name:
@@ -517,17 +407,13 @@ class KANSTPinn(nn.Module):
                 lstm_params += n
             elif 'attn' in name or 'ffn' in name:
                 attn_params += n
-            elif "fusion_proj" in name or "temporal_token_proj" in name:
-                fusion_params += n
             else:
                 other_params += n
         return {
             'total': total,
-            "temporal_mode": self.temporal_mode,
             'kan(spline+base)': spline_params,
             'fourier': fourier_params,
             'lstm': lstm_params,
             'attention+ffn': attn_params,
-            "fusion/token_proj": fusion_params,
             'other': other_params,
         }

@@ -82,6 +82,11 @@ def load_model(model, model_dir, device):
         model_path = os.path.join(model_dir, ckpts[-1])
 
     state = torch.load(model_path, map_location=device, weights_only=False)
+    # Some KAN grid buffers are created from expanded views.  Clone them
+    # before loading so recent PyTorch versions can copy checkpoint values.
+    for module in model.modules():
+        if hasattr(module, "grid") and torch.is_tensor(module.grid):
+            module.grid = module.grid.clone()
     if isinstance(state, dict) and "model_state" in state:
         model.load_state_dict(state["model_state"])
     else:
@@ -275,13 +280,14 @@ def save_gradient_region_map(grad, masks, out_dir):
     region_id[masks["high_gradient"]] = 2.0
 
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2))
-    im0 = axes[0].imshow(grad.T, origin="lower", cmap="viridis", aspect="equal")
+    # Solver-derived fields are stored in [y, x] order, which imshow expects.
+    im0 = axes[0].imshow(grad, origin="lower", cmap="viridis", aspect="equal")
     axes[0].set_title("Velocity-gradient magnitude")
     axes[0].set_xlabel("x index")
     axes[0].set_ylabel("y index")
     fig.colorbar(im0, ax=axes[0], fraction=0.046)
 
-    im1 = axes[1].imshow(region_id.T, origin="lower", cmap="Set2", aspect="equal", vmin=0, vmax=2)
+    im1 = axes[1].imshow(region_id, origin="lower", cmap="Set2", aspect="equal", vmin=0, vmax=2)
     axes[1].set_title("Gradient regions")
     axes[1].set_xlabel("x index")
     axes[1].set_ylabel("y index")
@@ -319,14 +325,14 @@ def save_local_error_maps(data, predictions, metrics_by_model, out_dir, time_ind
             pred = predictions[tag][:, :, idx]
             err = pred - ref[:, :, idx]
 
-            im0 = axes[0, col].imshow(pred.T, origin="lower", cmap="seismic",
+            im0 = axes[0, col].imshow(pred, origin="lower", cmap="seismic",
                                       vmin=-vmax_ref, vmax=vmax_ref, aspect="equal")
             axes[0, col].set_title(f"{label}\nprediction")
             axes[0, col].set_xlabel("x index")
             axes[0, col].set_ylabel("y index")
             fig.colorbar(im0, ax=axes[0, col], fraction=0.046)
 
-            im1 = axes[1, col].imshow(np.abs(err).T, origin="lower", cmap="inferno",
+            im1 = axes[1, col].imshow(np.abs(err), origin="lower", cmap="inferno",
                                       vmin=0.0, vmax=err_max, aspect="equal")
             axes[1, col].set_title(f"{label}\nabsolute error")
             axes[1, col].set_xlabel("x index")

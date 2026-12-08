@@ -176,7 +176,8 @@ def plot_velocity_overview(datasets, nx, out_dir):
 
 def plot_pressure_volume(name, p_ref, t_norm, out_dir, stride=2):
     spec = DATASET_SPECS[name]
-    n_x, n_y, n_t = p_ref.shape
+    # The finite-difference solver returns pressure in [y, x, t] order.
+    n_y, n_x, n_t = p_ref.shape
     x = np.linspace(0.0, spec["L_km"], n_x)
     y = np.linspace(0.0, spec["L_km"], n_y)
     t_phys = t_norm / (t_norm[-1] + 1e-12) * spec["T_s"]
@@ -186,8 +187,8 @@ def plot_pressure_volume(name, p_ref, t_norm, out_dir, stride=2):
     t_ds = t_phys[::stride]
     p_ds = p_ref[::stride, ::stride, ::stride]
 
-    sx = int(round(spec["source"][0] * (p_ds.shape[0] - 1)))
-    sy = int(round(spec["source"][1] * (p_ds.shape[1] - 1)))
+    sx = int(round(spec["source"][0] * (p_ds.shape[1] - 1)))
+    sy = int(round(spec["source"][1] * (p_ds.shape[0] - 1)))
 
     energy = np.percentile(np.abs(p_ref), 99.0, axis=(0, 1))
     start_idx = max(1, int(0.12 * len(energy)))
@@ -195,8 +196,8 @@ def plot_pressure_volume(name, p_ref, t_norm, out_dir, stride=2):
     xy_idx = int(np.argmin(np.abs(t_ds - t_phys[xy_idx_full])))
 
     top_vals = p_ds[:, :, xy_idx]
-    xt_vals = p_ds[:, sy, :].T
-    yt_vals = p_ds[sx, :, :].T
+    xt_vals = p_ds[sy, :, :].T
+    yt_vals = p_ds[:, sx, :].T
 
     plotted_values = np.concatenate([
         top_vals.ravel(),
@@ -218,7 +219,7 @@ def plot_pressure_volume(name, p_ref, t_norm, out_dir, stride=2):
     fig = plt.figure(figsize=(9.4, 6.9))
     ax = fig.add_subplot(111, projection="3d")
 
-    x_grid, y_grid = np.meshgrid(x_ds, y_ds, indexing="ij")
+    x_grid, y_grid = np.meshgrid(x_ds, y_ds, indexing="xy")
     top_z = np.full_like(x_grid, t_ds[xy_idx])
     ax.plot_surface(
         x_grid, y_grid, top_z,
@@ -280,7 +281,7 @@ def plot_wave_snapshots(name, p_ref, t_norm, out_dir):
     fig, axes = plt.subplots(1, len(indices), figsize=(3.2 * len(indices), 3.2))
     vmax = np.max(np.abs(p_ref))
     for ax, idx in zip(axes, indices):
-        im = ax.imshow(p_ref[:, :, idx].T, origin="lower", extent=extent_km(name),
+        im = ax.imshow(p_ref[:, :, idx], origin="lower", extent=extent_km(name),
                        cmap="seismic", vmin=-vmax, vmax=vmax, aspect="equal")
         ax.set_title(f"t={t_phys[idx]:.2f}s")
         ax.set_xlabel("x (km)")
@@ -295,7 +296,8 @@ def plot_wave_snapshots(name, p_ref, t_norm, out_dir):
 
 def plot_space_time_slices(name, p_ref, t_norm, out_dir):
     spec = DATASET_SPECS[name]
-    n_x, n_y, _ = p_ref.shape
+    # p_ref follows [y, x, t].
+    n_y, n_x, _ = p_ref.shape
     sx = int(round(spec["source"][0] * (n_x - 1)))
     sy = int(round(spec["source"][1] * (n_y - 1)))
     t_phys = t_norm / (t_norm[-1] + 1e-12) * spec["T_s"]
@@ -303,8 +305,8 @@ def plot_space_time_slices(name, p_ref, t_norm, out_dir):
     x = np.linspace(0.0, L, n_x)
     y = np.linspace(0.0, L, n_y)
 
-    xt = p_ref[:, sy, :].T
-    yt = p_ref[sx, :, :].T
+    xt = p_ref[sy, :, :].T
+    yt = p_ref[:, sx, :].T
     vmax = max(np.max(np.abs(xt)), np.max(np.abs(yt)))
 
     fig, axes = plt.subplots(1, 2, figsize=(10.0, 4.0))
@@ -354,7 +356,7 @@ def plot_dataset_panel(name, p_ref, t_norm, out_dir):
 
     vmax = np.max(np.abs(p_ref))
     for ax, idx in zip(axes[1:], indices):
-        im = ax.imshow(p_ref[:, :, idx].T, origin="lower", extent=extent_km(name),
+        im = ax.imshow(p_ref[:, :, idx], origin="lower", extent=extent_km(name),
                        cmap="seismic", vmin=-vmax, vmax=vmax, aspect="equal")
         ax.set_title(f"p, t={t_phys[idx]:.2f}s")
         ax.set_xlabel("x (km)")
@@ -385,6 +387,9 @@ def main():
         print(f"Generating reference wavefield for {name}...")
         p_ref, xx, yy, t = solve_dataset(name, args.nx)
         plot_pressure_volume(name, p_ref, t, args.out_dir)
+        plot_wave_snapshots(name, p_ref, t, args.out_dir)
+        plot_space_time_slices(name, p_ref, t, args.out_dir)
+        plot_dataset_panel(name, p_ref, t, args.out_dir)
 
 
 if __name__ == "__main__":

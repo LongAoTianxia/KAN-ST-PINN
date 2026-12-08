@@ -4,8 +4,6 @@ import sys
 import argparse
 import random
 import math
-import time
-from contextlib import nullcontext
 import numpy as np
 import torch
 import torch.nn as nn
@@ -32,28 +30,7 @@ from PINNs_util.PINNs_aux import (
     rand_boundary, bc_residual_absorbing, update_lambda
 )
 from PINNs_util.kan_pinn import KANPinn, KANSTPinn
-from PINNs_util.datasets import (
-    _marmousi_velocity,
-    _overthrust_velocity,
-    _threelayer_velocity,
-    generate_marmousi,
-    generate_overthrust,
-)
-
-KAN_TEMPORAL_VARIANTS = {
-    "bilstm_attention": {
-        "tag": "kan_st_pinn",
-        "name": "KAN-ST-PINN (KAN+BiLSTM+Attention)",
-    },
-    "bilstm_no_attention": {
-        "tag": "kan_bilstm_no_attention",
-        "name": "KAN-BiLSTM-PINN (w/o Attention)",
-    },
-    "attention_no_bilstm": {
-        "tag": "kan_attention_no_bilstm",
-        "name": "KAN-Attention-PINN (w/o BiLSTM)",
-    },
-}
+from PINNs_util.datasets import generate_marmousi, generate_overthrust
 
 
 # =======
@@ -79,35 +56,31 @@ class Config:
     num_heads = 4        # attention heads
     n_attn_layers = 2    # cross-attention layers
     dropout = 0.0
-    temporal_mode = "bilstm_attention"
     pure_kan = False     # if True, use pure KAN-PINN (no LSTM/Attention)
 
     # 训练参数
     n_epochs = 10000
     learning_rate = 1e-3     # KAN benefits from slightly higher LR
     n_ini = 20
-    n_data = 0
+    n_data = 5000
     n_colloc = 4000
-    n_bc = 0   #800
+    n_bc = 800
     ratio_gaussian = 0.85
     bc_type = 'absorbing'
     grad_clip = 1.0
-    mini_batch_ini = 8000
-    ini_chunk_size = 4000
+    mini_batch_ini = 4000
 
     # 损失权重
     w_ini = 10.0
     w_pde = 0.01
     w_bc  = 0.01
-    w_data = 0.0
-    use_adaptive_lambda = True
+    w_data = 10.0
+    use_adaptive_lambda = False
     lambda_alpha = 0.9
     lambda_update_freq = 200
 
     # 因果加权
     use_causal = True
-    n_causal = 100
-    auto_epochs = True
     causal_eps = 3.0
     causal_eps_final = 0.5   # relax causal weighting over training
 
@@ -126,7 +99,6 @@ class Config:
     # 路径
     FIGURES_DIR = "./figures"
     MODEL_DIR   = "./trained"
-    DATA_ROOT   = "./datasets"
     DATASET     = "threelayer"
 
 
@@ -191,67 +163,8 @@ def prepare_threelayer(config, device):
     }
 
 
-def make_c_func(name):
-    if name == 'threelayer':
-        def c_func(xx, yy, tensor=False):
-            return _threelayer_velocity(xx, yy, tensor=tensor)
-        return c_func
-    if name == 'marmousi':
-        def c_func(xx, yy, tensor=False):
-            return _marmousi_velocity(xx, yy, tensor=tensor) / 4.5
-        return c_func
-    if name == 'overthrust':
-        def c_func(xx, yy, tensor=False):
-            return _overthrust_velocity(xx, yy, tensor=tensor) / 6.0
-        return c_func
-    raise ValueError(f"Unknown dataset: {name}")
-
-
-def load_npz_dataset(config, device):
-    name = config.DATASET.lower()
-    path = os.path.join(config.DATA_ROOT, f"{name}.npz")
-    if not os.path.exists(path):
-        return None
-
-    raw = np.load(path)
-    xx = raw["xx"]
-    yy = raw["yy"]
-    if xx.shape[0] != config.Nx or yy.shape[0] != config.Ny:
-        print(
-            f"Dataset file {path} has grid {xx.shape[0]}x{yy.shape[0]}, "
-            f"but config requests {config.Nx}x{config.Ny}; regenerating."
-        )
-        return None
-
-    t = raw["t"]
-    xy = np.column_stack((xx.reshape(-1, 1), yy.reshape(-1, 1)))
-    r_ref = xyt_tensor(xy, t, device)
-    c_func = make_c_func(name)
-    return {
-        'L': float(raw["L"]),
-        'T': float(raw["T"]),
-        'L_phys': float(raw["L_phys"]) if "L_phys" in raw.files else float(raw["L"]),
-        'T_phys': float(raw["T_phys"]) if "T_phys" in raw.files else float(raw["T"]),
-        'p_ref': raw["p_ref"],
-        'xx': xx,
-        'yy': yy,
-        't': t,
-        'xy': xy,
-        'r_ref': r_ref,
-        'n_T': t.shape[0],
-        'n_L': xx.shape[0],
-        'c': raw["c"] if "c" in raw.files else c_func(xx, yy, tensor=False),
-        'c_func': c_func,
-        'p_max': float(raw["p_max"]) if "p_max" in raw.files else 1.0,
-    }
-
-
 def prepare_dataset(config, device):
     name = config.DATASET.lower()
-    data = load_npz_dataset(config, device)
-    if data is not None:
-        print(f"Loaded dataset from {os.path.join(config.DATA_ROOT, name + '.npz')}")
-        return data
     if name == 'threelayer':
         return prepare_threelayer(config, device)
     elif name == 'marmousi':
@@ -313,22 +226,16 @@ def create_model(config, device):
             num_heads=config.num_heads,
             n_attn_layers=config.n_attn_layers,
             dropout=config.dropout,
-            temporal_mode=config.temporal_mode,
         ).to(device)
-        tag = KAN_TEMPORAL_VARIANTS[config.temporal_mode]["name"]
+        tag = "KAN-ST-PINN"
 
     param_info = model.count_parameters()
     print(f"[{tag}] Created model: {param_info['total']:,} parameters")
     for k, v in param_info.items():
         if k != 'total':
-            if isinstance(v, int):
-                print(f"  {k}: {v:,}")
-            else:
-                print(f"  {k}: {v}")
+            print(f"  {k}: {v:,}")
     print(f"  Config: d_model={config.d_model}, kan_layers={config.spatial_kan_layers}, "
           f"grid={config.grid_size}, spline_k={config.spline_order}")
-    if not config.pure_kan:
-        print(f"  temporal_mode={config.temporal_mode}")
     return model
 
 
@@ -395,74 +302,7 @@ def _pregenerate_colloc_pool(pool_size, n_colloc, L, T, device, ratio_gaussian=0
     return pools
 
 
-def sample_colloc(config, data, device, t_max):
-    return _pregenerate_colloc_pool(
-        1,
-        config.n_colloc,
-        data['L'],
-        t_max,
-        device,
-        ratio_gaussian=config.ratio_gaussian,
-        late_uniform_frac=getattr(config, 'late_colloc_uniform', 0.0),
-    )[0]
-
-
-def causal_time_limit(epoch, data, config):
-    if not getattr(config, 'use_causal', False):
-        return float(data['t'][-1]), data['n_T'] - 1
-    i_causal = min(epoch // max(1, int(config.n_causal)) + 1, data['n_T'] - 1)
-    return float(data['t'][i_causal]), i_causal
-
-
-def adapt_training_schedule(config, data):
-    config.n_causal = max(1, int(getattr(config, 'n_causal', 1)))
-    if getattr(config, 'use_causal', False) and getattr(config, 'auto_epochs', False):
-        config.n_epochs = int(config.n_causal * (data['n_T'] - 1))
-    else:
-        config.n_epochs = max(1, int(config.n_epochs))
-
-
-def mse_chunked(model, r, target, chunk_size):
-    n_total = r.shape[0]
-    if chunk_size <= 0 or n_total <= chunk_size:
-        pred = model(r)
-        return torch.mean((pred - target) ** 2)
-
-    loss_sum = torch.zeros((), device=r.device)
-    for start in range(0, n_total, chunk_size):
-        end = min(start + chunk_size, n_total)
-        pred = model(r[start:end])
-        loss_sum = loss_sum + torch.sum((pred - target[start:end]) ** 2)
-    return loss_sum / n_total
-
-
-def second_derivative_attention_context():
-    if not torch.cuda.is_available():
-        return nullcontext()
-
-    try:
-        from torch.nn.attention import SDPBackend, sdpa_kernel
-        return sdpa_kernel(SDPBackend.MATH)
-    except Exception:
-        pass
-
-    if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "sdp_kernel"):
-        try:
-            return torch.backends.cuda.sdp_kernel(
-                enable_flash=False,
-                enable_mem_efficient=False,
-                enable_math=True,
-            )
-        except TypeError:
-            return torch.backends.cuda.sdp_kernel(
-                enable_flash=False,
-                enable_math=True,
-            )
-
-    return nullcontext()
-
-
-def train_model(model, data, r_ini, p_ini, config, device, save_dir=None, fig_dir=None,
+def train_model(model, data, r_ini, p_ini, config, device, save_dir=None,
                 start_epoch=0, optimizer_state=None, history_prev=None):
     n_epochs = config.n_epochs
     optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
@@ -475,31 +315,18 @@ def train_model(model, data, r_ini, p_ini, config, device, save_dir=None, fig_di
     # 预生成配置点和边界点
     pool_size = 100  # recycle every 100 epochs
     t_max_pre = float(data['t'][-1])
-    use_bc = (config.bc_type == 'absorbing' and config.n_bc > 0)
-    if getattr(config, 'use_causal', False):
-        colloc_pool = None
-        print(
-            f"  Causal PDE time window enabled: advance one time step every "
-            f"{max(1, int(config.n_causal))} epochs"
-        )
-    else:
-        print(f"  Pre-generating {pool_size} collocation pools (n_colloc={config.n_colloc})...")
-        colloc_pool = _pregenerate_colloc_pool(
-            pool_size, config.n_colloc, data['L'], t_max_pre, device,
-            ratio_gaussian=config.ratio_gaussian,
-            late_uniform_frac=getattr(config, 'late_colloc_uniform', 0.0))
+    print(f"  Pre-generating {pool_size} collocation pools (n_colloc={config.n_colloc})...")
+    colloc_pool = _pregenerate_colloc_pool(
+        pool_size, config.n_colloc, data['L'], t_max_pre, device,
+        ratio_gaussian=config.ratio_gaussian,
+        late_uniform_frac=getattr(config, 'late_colloc_uniform', 0.0))
     bc_pool = []
-    if use_bc:
-        print(f"  Pre-generating {pool_size} boundary pools (n_bc={config.n_bc})...")
-        for _ in range(pool_size):
-            r_bc, side = rand_boundary(config.n_bc, data['L'], t_max_pre, device)
-            bc_pool.append((r_bc.detach(), side))
-    else:
-        print("  Boundary loss disabled (n_bc <= 0 or bc_type != 'absorbing')")
+    for _ in range(pool_size):
+        r_bc, side = rand_boundary(config.n_bc, data['L'], t_max_pre, device)
+        bc_pool.append((r_bc.detach(), side))
 
     # 预加载监督数据到GPU
-    use_data = (config.n_data > 0)
-    if use_data and 'p_ref_gpu' not in data:
+    if 'p_ref_gpu' not in data:
         p_flat = data['p_ref'].flatten()
         data['p_ref_gpu'] = torch.tensor(p_flat, dtype=torch.float32, device=device).unsqueeze(1)
         print(f"  Pre-loaded p_ref on GPU ({data['p_ref_gpu'].shape[0]} points)")
@@ -522,32 +349,17 @@ def train_model(model, data, r_ini, p_ini, config, device, save_dir=None, fig_di
     mse = nn.MSELoss()
 
     t_max = float(data['t'][-1])
+    use_bc = (config.bc_type == 'absorbing')
+    use_data = (config.n_data > 0)
 
     if history_prev is not None:
         history = history_prev
-        history.setdefault('train_time_sec', 0.0)
     else:
         history = {'loss_ini': [], 'loss_pde': [], 'loss_bc': [],
-                   'loss_data': [], 'loss_total': [], 'train_time_sec': 0.0}
-    history.setdefault('lamb_ini', [])
-    history.setdefault('lamb_pde', [])
-    history.setdefault('lamb_bc', [])
-    history.setdefault('lambda_ratio_pde', [])
-    history.setdefault('lambda_ratio_bc', [])
+                   'loss_data': [], 'loss_total': []}
 
     mini_bs = config.mini_batch_ini
     n_ini_total = r_ini.shape[0]
-    lamb = [
-        torch.tensor(1.0, device=device),
-        torch.tensor(1.0, device=device),
-        torch.tensor(1.0, device=device),
-    ]
-    if history['lamb_ini'] and history['lamb_pde'] and history['lamb_bc']:
-        lamb = [
-            torch.tensor(float(history['lamb_ini'][-1]), device=device),
-            torch.tensor(float(history['lamb_pde'][-1]), device=device),
-            torch.tensor(float(history['lamb_bc'][-1]), device=device),
-        ]
 
     status_file = os.path.join(save_dir, 'status.txt') if save_dir else None
     if save_dir:
@@ -555,32 +367,26 @@ def train_model(model, data, r_ini, p_ini, config, device, save_dir=None, fig_di
     best_sup_loss = float('inf')  # Track best supervised loss for fixed PDE cap
 
     print(f"Training KAN-PINN for {n_epochs} epochs (device={device}), starting from epoch {start_epoch}...")
-    prior_train_time = float(history.get('train_time_sec', 0.0) or 0.0)
-    train_start_time = time.time()
     for epoch in tqdm(range(start_epoch, n_epochs), desc='Training', ncols=80,
                       mininterval=30, file=sys.stderr):
         optimizer.zero_grad()
 
         # 初始条件损失
-        if mini_bs <= 0 or n_ini_total <= mini_bs:
-            loss_ini = mse_chunked(compiled_model, r_ini, p_ini, config.ini_chunk_size)
+        if n_ini_total <= mini_bs:
+            p_pred = compiled_model(r_ini)
+            loss_ini = mse(p_pred, p_ini)
         else:
             idx = torch.randperm(n_ini_total, device=device)[:mini_bs]
             p_pred = compiled_model(r_ini[idx])
             loss_ini = mse(p_pred, p_ini[idx])
 
         # PDE残差
-        t_colloc_max, i_causal = causal_time_limit(epoch, data, config)
-        if getattr(config, 'use_causal', False):
-            r_colloc = sample_colloc(config, data, device, t_colloc_max).requires_grad_(True)
-        else:
-            r_colloc = colloc_pool[epoch % pool_size].clone().requires_grad_(True)
+        r_colloc = colloc_pool[epoch % pool_size].clone().requires_grad_(True)
         c_colloc = data['c_func'](r_colloc[:, 0:1], r_colloc[:, 1:2], tensor=True)
-        #with torch.backends.cudnn.flags(enabled=False):
-        with second_derivative_attention_context(), torch.backends.cudnn.flags(enabled=False):
+        with torch.backends.cudnn.flags(enabled=False):
             p_colloc = model(r_colloc)
         pde_res = pde_residual(p_colloc, r_colloc, c_colloc)
-        if False:
+        if getattr(config, 'use_causal', False) and t_max > 0:
             # 因果eps松弛：初期严格，逐渐放松
             progress = min(1.0, epoch / max(1, n_epochs * 0.8))
             eps_now = config.causal_eps + (config.causal_eps_final - config.causal_eps) * progress
@@ -595,8 +401,7 @@ def train_model(model, data, r_ini, p_ini, config, device, save_dir=None, fig_di
             r_bc_det, side = bc_pool[epoch % pool_size]
             r_bc = r_bc_det.clone().requires_grad_(True)
             c_bc = data['c_func'](r_bc[:, 0:1], r_bc[:, 1:2], tensor=True)
-            #with torch.backends.cudnn.flags(enabled=False):
-            with second_derivative_attention_context(), torch.backends.cudnn.flags(enabled=False):
+            with torch.backends.cudnn.flags(enabled=False):
                 p_bc = model(r_bc)
             bc_res = bc_residual_absorbing(p_bc, r_bc, side, c_bc)
             loss_bc = mse(bc_res, torch.zeros_like(p_bc))
@@ -615,58 +420,48 @@ def train_model(model, data, r_ini, p_ini, config, device, save_dir=None, fig_di
             loss_data = torch.tensor(0.0, device=device)
 
         # PDE课程学习权重
+        w_ini = config.w_ini
+        w_pde = config.w_pde
+        w_bc  = config.w_bc
+        w_data = config.w_data
+
         pde_warmup = config.pde_warmup_epochs
         pde_rampup = config.pde_rampup_epochs
-        pde_ramp_factor = 1.0
-        bc_ramp_factor = 1.0 if use_bc else 0.0
-        if False and epoch < pde_warmup:
-            pde_ramp_factor = 0.0
-            bc_ramp_factor = 0.0
-        elif False and epoch < pde_warmup + pde_rampup and pde_rampup > 0:
-            ramp_frac = (epoch - pde_warmup) / max(1, pde_rampup)
-            pde_ramp_factor = ramp_frac
-            bc_ramp_factor = ramp_frac if use_bc else 0.0
+        if epoch < pde_warmup:
+            w_pde = 0.0
+            w_bc = 0.0
+        elif epoch < pde_warmup + pde_rampup and pde_rampup > 0:
+            ramp_frac = (epoch - pde_warmup) / pde_rampup
+            w_pde = config.w_pde * ramp_frac
+            w_bc = config.w_bc * ramp_frac
 
         # PDE/BC自归一化，防止B样条梯度爆炸
-        if config.use_adaptive_lambda:
-            if epoch % config.lambda_update_freq == 0:
-                if use_bc:
-                    lamb = update_lambda(model, [loss_ini, loss_pde, loss_bc], lamb, config.lambda_alpha)
-                else:
-                    lamb_2 = update_lambda(model, [loss_ini, loss_pde], lamb[:2], config.lambda_alpha)
-                    lamb = [lamb_2[0], lamb_2[1], torch.tensor(1.0, device=device)]
-            ratio_pde = lamb[1] / (lamb[0] + 1e-12)
-            ratio_bc = lamb[2] / (lamb[0] + 1e-12) if use_bc else torch.tensor(0.0, device=device)
+        if loss_pde.item() > 1.0:
+            loss_pde_n = loss_pde / loss_pde.detach()
         else:
-            ratio_pde = torch.tensor(config.w_pde, device=device)
-            ratio_bc = torch.tensor(config.w_bc if use_bc else 0.0, device=device)
-
+            loss_pde_n = loss_pde
+        if loss_bc.item() > 1.0:
+            loss_bc_n = loss_bc / loss_bc.detach()
+        else:
+            loss_bc_n = loss_bc
 
         # 监督损失
-        if config.use_adaptive_lambda:
-            loss_phys = ratio_pde * loss_pde
-            loss = loss_ini + loss_phys
-            if use_bc:
-                loss = loss + ratio_bc * loss_bc
-            if use_data:
-                loss = loss + config.w_data * loss_data
-            max_phys = float('nan')
-        else:
-            loss_sup = config.w_ini * loss_ini
-            if use_data:
-                loss_sup = loss_sup + config.w_data * loss_data
+        loss_sup = w_ini * loss_ini
+        if use_data:
+            loss_sup = loss_sup + w_data * loss_data
 
         # 记录监督损失最优值
-            sup_val = loss_sup.item()
-            if sup_val < best_sup_loss:
-                best_sup_loss = sup_val
+        sup_val = loss_sup.item()
+        if sup_val < best_sup_loss:
+            best_sup_loss = sup_val
 
         # 物理损失cap: PDE+BC不超过最优监督损失的50%
-            loss_phys = pde_ramp_factor * ratio_pde * loss_pde + bc_ramp_factor * ratio_bc * loss_bc
-            max_phys = best_sup_loss * 0.5
-            if loss_phys.item() > max_phys and max_phys > 1e-10:
-                loss_phys = loss_phys * (max_phys / (loss_phys.detach().item() + 1e-10))
-            loss = loss_sup + loss_phys
+        loss_phys = w_pde * loss_pde_n + w_bc * loss_bc_n
+        max_phys = best_sup_loss * 0.5
+        if loss_phys.item() > max_phys and max_phys > 1e-10:
+            loss_phys = loss_phys * (max_phys / (loss_phys.detach().item() + 1e-10))
+
+        loss = loss_sup + loss_phys
         loss.backward()
 
         if config.grad_clip > 0:
@@ -681,29 +476,15 @@ def train_model(model, data, r_ini, p_ini, config, device, save_dir=None, fig_di
         history['loss_bc'].append(loss_bc.item())
         history['loss_data'].append(loss_data.item() if use_data else 0.0)
         history['loss_total'].append(loss.item())
-        history['lamb_ini'].append(float(lamb[0].detach().cpu()))
-        history['lamb_pde'].append(float(lamb[1].detach().cpu()))
-        history['lamb_bc'].append(float(lamb[2].detach().cpu()))
-        history['lambda_ratio_pde'].append(float(ratio_pde.detach().cpu()))
-        history['lambda_ratio_bc'].append(float(ratio_bc.detach().cpu()))
-        history['train_time_sec'] = prior_train_time + (time.time() - train_start_time)
 
         if epoch % 100 == 99:
             lr_now = optimizer.param_groups[0]['lr']
-            if config.use_adaptive_lambda:
-                print(f"  [{epoch+1}] total={loss.item():.3e}  ini={loss_ini.item():.3e}"
-                      f"  pde={loss_pde.item():.3e}  bc={loss_bc.item():.3e}"
-                      f"  data={loss_data.item():.3e}  lr={lr_now:.2e}"
-                      f"  lambda_ratio=[{ratio_pde.item():.3e},{ratio_bc.item():.3e}]"
-                      f"  t_pde={t_colloc_max:.3f} i_causal={i_causal}")
-            else:
-                cap_info = f"  cap={max_phys:.2e}" if pde_ramp_factor > 0 else ""
-                print(f"  [{epoch+1}] total={loss.item():.3e}  ini={loss_ini.item():.3e}"
-                      f"  pde={loss_pde.item():.3e}  bc={loss_bc.item():.3e}"
-                      f"  data={loss_data.item():.3e}  lr={lr_now:.2e}"
-                      f"  w=[{float(config.w_pde * pde_ramp_factor):.3e},{float(config.w_ini):.1f},"
-                      f"{float(config.w_bc * bc_ramp_factor):.3e},{float(config.w_data):.1f}]"
-                      f"{cap_info}")
+            cap_info = f"  cap={max_phys:.2e}" if w_pde > 0 else ""
+            print(f"  [{epoch+1}] total={loss.item():.3e}  ini={loss_ini.item():.3e}"
+                  f"  pde={loss_pde.item():.3e}  bc={loss_bc.item():.3e}"
+                  f"  data={loss_data.item():.3e}  lr={lr_now:.2e}"
+                  f"  w=[{float(w_pde):.3f},{float(w_ini):.1f},{float(w_bc):.3f},{float(w_data):.1f}]"
+                  f"{cap_info}")
 
         # 每10轮写状态文件
         if status_file and epoch % 10 == 0:
@@ -717,23 +498,9 @@ def train_model(model, data, r_ini, p_ini, config, device, save_dir=None, fig_di
                 'optimizer_state': optimizer.state_dict(),
                 'history': history,
                 'epoch': epoch + 1,
-                'train_time_sec': history['train_time_sec'],
             }, os.path.join(save_dir, f'checkpoint_epoch{epoch+1}.pt'))
             torch.save(history, os.path.join(save_dir, 'history.pt'))
 
-        if fig_dir and (epoch + 1) % 1000 == 0:
-            os.makedirs(fig_dir, exist_ok=True)
-            if save_dir:
-                torch.save(history, os.path.join(save_dir, 'history.pt'))
-            was_training = model.training
-            model.eval()
-            metrics = evaluate_model(model, data, device)
-            save_loss_curves(history, fig_dir)
-            save_comparison_plot(metrics['p_est'], data, fig_dir)
-            if was_training:
-                model.train()
-
-    history['train_time_sec'] = prior_train_time + (time.time() - train_start_time)
     return history
 
 
@@ -856,7 +623,7 @@ def save_comparison_plot(p_est, data, save_dir):
 # 主函数
 
 def run(config, device, resume=False):
-    tag = "kan_pinn" if config.pure_kan else KAN_TEMPORAL_VARIANTS[config.temporal_mode]["tag"]
+    tag = "kan_pinn" if config.pure_kan else "kan_st_pinn"
     out_dir = os.path.join(config.MODEL_DIR, config.DATASET, tag)
     fig_dir = os.path.join(config.FIGURES_DIR, config.DATASET, tag)
 
@@ -864,7 +631,6 @@ def run(config, device, resume=False):
     data = prepare_dataset(config, device)
     if not config.pure_kan:
         align_temporal_config(config, data)
-    adapt_training_schedule(config, data)
 
     r_ini, p_ini = prepare_initial_condition(data, config, device)
     model = create_model(config, device)
@@ -897,23 +663,17 @@ def run(config, device, resume=False):
         else:
             print("No checkpoint found, starting from scratch.")
 
-    history = train_model(model, data, r_ini, p_ini, config, device, save_dir=out_dir, fig_dir=fig_dir,
+    history = train_model(model, data, r_ini, p_ini, config, device, save_dir=out_dir,
                           start_epoch=start_epoch, optimizer_state=optimizer_state,
                           history_prev=history_prev)
 
     os.makedirs(out_dir, exist_ok=True)
-    torch.save({
-        'model_state': model.state_dict(),
-        'history': history,
-        'epoch': config.n_epochs,
-        'train_time_sec': history.get('train_time_sec', 0.0),
-    }, os.path.join(out_dir, 'model.pt'))
+    torch.save(model.state_dict(), os.path.join(out_dir, 'model.pt'))
     torch.save(history, os.path.join(out_dir, 'history.pt'))
 
     metrics = evaluate_model(model, data, device)
-    model_name = 'KAN-PINN' if config.pure_kan else KAN_TEMPORAL_VARIANTS[config.temporal_mode]["name"]
+    model_name = 'KAN-PINN' if config.pure_kan else 'KAN-ST-PINN'
     print(f"\n[{model_name}] Relative L2 = {metrics['rel_l2']:.6f}  MAE = {metrics['mae']:.6f}")
-    print(f"[{model_name}] Train time = {history.get('train_time_sec', 0.0):.1f}s ({history.get('train_time_sec', 0.0)/3600:.3f}h)")
 
     save_loss_curves(history, fig_dir)
     save_comparison_plot(metrics['p_est'], data, fig_dir)
@@ -921,51 +681,10 @@ def run(config, device, resume=False):
     return metrics
 
 
-def run_ablation(config, device, resume=False):
-    """Run KAN-ST-PINN temporal ablations under the same training protocol."""
-    if config.pure_kan:
-        raise ValueError("--ablation is only for KAN-ST temporal variants; do not combine it with --pure-kan.")
-
-    results = {}
-    ablation_modes = ("bilstm_no_attention", "attention_no_bilstm")
-    # 消融实验包含KANSTPINN
-    # for temporal_mode, meta in KAN_TEMPORAL_VARIANTS.items():
-    for temporal_mode in ablation_modes:
-        meta = KAN_TEMPORAL_VARIANTS[temporal_mode]
-        print(f"\n{'='*60}")
-        print(f"  KAN-ST ABLATION: {meta['name']} on {config.DATASET}")
-        print(f"  temporal_mode={temporal_mode}")
-        print(f"{'='*60}")
-
-        config.temporal_mode = temporal_mode
-        metrics = run(config, device, resume=resume)
-        results[temporal_mode] = metrics
-
-    print(f"\n{'='*60}")
-    print(f"  KAN-ST ABLATION SUMMARY - {config.DATASET}")
-    print(f"{'='*60}")
-    print(f"{'Variant':<26} {'Rel L2':>12} {'MAE':>12}")
-    print("-" * 52)
-    for temporal_mode, metrics in results.items():
-        print(f"{temporal_mode:<26} {metrics['rel_l2']:>12.6f} {metrics['mae']:>12.6f}")
-
-    summary_dir = os.path.join(config.FIGURES_DIR, config.DATASET)
-    os.makedirs(summary_dir, exist_ok=True)
-    summary_path = os.path.join(summary_dir, "kan_st_ablation_summary.txt")
-    with open(summary_path, "w", encoding="utf-8") as f:
-        f.write(f"{'Variant':<26} {'Rel L2':>12} {'MAE':>12}\n")
-        f.write("-" * 52 + "\n")
-        for temporal_mode, metrics in results.items():
-            f.write(f"{temporal_mode:<26} {metrics['rel_l2']:>12.6f} {metrics['mae']:>12.6f}\n")
-    print(f"Saved: {summary_path}")
-
-    return results
-
-
 def parse_args():
     parser = argparse.ArgumentParser(description='KAN-PINN Training for 2D Acoustic Wave')
     parser.add_argument('--dataset', type=str, default='threelayer',
-                       choices=['threelayer', 'marmousi', 'overthrust', 'all'])
+                       choices=['threelayer', 'marmousi', 'overthrust'])
     parser.add_argument('--epochs', type=int, default=None)
     parser.add_argument('--lr', type=float, default=None)
     parser.add_argument('--nx', type=int, default=None)
@@ -973,12 +692,6 @@ def parse_args():
     parser.add_argument('--w-pde', type=float, default=None)
     parser.add_argument('--w-bc', type=float, default=None)
     parser.add_argument('--n-colloc', type=int, default=None)
-    parser.add_argument('--n-bc', type=int, default=None)
-    parser.add_argument('--mini-batch-ini', type=int, default=None,
-                       help='Initial-condition samples per epoch; <= 0 uses all IC points')
-    parser.add_argument('--ini-chunk-size', type=int, default=None,
-                       help='Chunk size used when mini_batch_ini <= 0')
-    parser.add_argument('--data-root', type=str, default=None)
     parser.add_argument('--d-model', type=int, default=None,
                        help='Model hidden dimension (default: 128)')
     parser.add_argument('--kan-layers', type=int, default=None,
@@ -989,47 +702,24 @@ def parse_args():
                        help='B-spline order (default: 3, cubic)')
     parser.add_argument('--pure-kan', action='store_true',
                        help='Use pure KAN-PINN (no LSTM/Attention) for ablation')
-    parser.add_argument('--ablation', action='store_true',
-                       help='Run KAN-ST temporal ablations')
     parser.add_argument('--pde-warmup', type=int, default=None)
     parser.add_argument('--pde-rampup', type=int, default=None)
-    parser.add_argument('--adaptive-lambda', dest='adaptive_lambda', action='store_true', default=None,
-                       help='Use gradient-norm adaptive weights for IC/PDE/BC losses')
-    parser.add_argument('--fixed-weights', dest='adaptive_lambda', action='store_false',
-                       help='Use fixed w_ini/w_pde/w_bc weights with the legacy physics cap')
-    parser.add_argument('--lambda-update-freq', type=int, default=None,
-                       help='Adaptive loss-weight update interval in epochs')
-    parser.add_argument('--lambda-alpha', type=float, default=None,
-                       help='EMA smoothing factor for adaptive loss weights')
-    parser.add_argument('--causal', dest='use_causal', action='store_true', default=None,
-                       help='Use Raissi-style causal PDE time-window training')
-    parser.add_argument('--no-causal', dest='use_causal', action='store_false',
-                       help='Disable causal PDE time-window training')
-    parser.add_argument('--n-causal', type=int, default=None,
-                       help='Epochs per causal time-step; if --epochs is omitted, total epochs = n_causal * (n_T - 1)')
     parser.add_argument('--quick', action='store_true',
                        help='Fast screening mode')
-    parser.add_argument('--with-data', type=int, default=None,
-                       help='Enable reference wavefield data supervision with this many samples per epoch')
+    parser.add_argument('--no-data', action='store_true',
+                       help='Disable data supervision')
     parser.add_argument('--resume', action='store_true',
                        help='Resume training from latest checkpoint')
-    # 消融设置
-    parser.add_argument(
-        "--temporal-mode",
-        choices=list(KAN_TEMPORAL_VARIANTS.keys()),
-        default="bilstm_attention",
-        help='KAN-ST temporal mode for a single run',
-    )
     return parser.parse_args()
 
 
-def config_from_args(args, dataset):
+def main():
+    args = parse_args()
     config = Config()
-    config.DATASET = dataset
+    config.DATASET = args.dataset
 
     if args.quick:
         config.n_epochs = 600
-        config.auto_epochs = False
         config.Nx = 40
         config.Ny = 40
         config.T = 1.3
@@ -1040,74 +730,31 @@ def config_from_args(args, dataset):
         config.pde_rampup_epochs = 150
 
     # 命令行覆盖
-    if args.epochs is not None:
-        config.n_epochs = args.epochs
-        config.auto_epochs = False
+    if args.epochs is not None:    config.n_epochs = args.epochs
     if args.lr is not None:        config.learning_rate = args.lr
     if args.nx is not None:        config.Nx = args.nx; config.Ny = args.nx
     if args.T is not None:         config.T = args.T
     if args.w_pde is not None:     config.w_pde = args.w_pde
     if args.w_bc is not None:      config.w_bc = args.w_bc
     if args.n_colloc is not None:  config.n_colloc = args.n_colloc
-    if args.n_bc is not None:      config.n_bc = args.n_bc
-    if args.mini_batch_ini is not None: config.mini_batch_ini = args.mini_batch_ini
-    if args.ini_chunk_size is not None: config.ini_chunk_size = args.ini_chunk_size
-    if args.data_root is not None: config.DATA_ROOT = args.data_root
     if args.d_model is not None:   config.d_model = args.d_model
     if args.kan_layers is not None: config.spatial_kan_layers = args.kan_layers
     if args.grid_size is not None: config.grid_size = args.grid_size
     if args.spline_order is not None: config.spline_order = args.spline_order
     if args.pure_kan:              config.pure_kan = True
-    config.temporal_mode = args.temporal_mode
     if args.pde_warmup is not None:   config.pde_warmup_epochs = args.pde_warmup
     if args.pde_rampup is not None:   config.pde_rampup_epochs = args.pde_rampup
-    if args.adaptive_lambda is not None: config.use_adaptive_lambda = args.adaptive_lambda
-    if args.lambda_update_freq is not None: config.lambda_update_freq = args.lambda_update_freq
-    if args.lambda_alpha is not None: config.lambda_alpha = args.lambda_alpha
-    if args.use_causal is not None: config.use_causal = args.use_causal
-    if args.n_causal is not None: config.n_causal = args.n_causal
-    if args.with_data is not None:
-        config.n_data = args.with_data
-        config.w_data = 10.0
+    if args.no_data:               config.n_data = 0
 
-    return config
-
-
-def print_run_config(config, mode):
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"Device: {device}")
     print(f"Dataset: {config.DATASET}")
+    mode = 'KAN-PINN (pure)' if config.pure_kan else 'KAN-ST-PINN (KAN+LSTM+Attention)'
     print(f"Mode: {mode}")
     print(f"Config: d_model={config.d_model}, kan_layers={config.spatial_kan_layers}, "
           f"grid_size={config.grid_size}, spline_order={config.spline_order}")
-    print(f"Training points: n_ini={config.n_ini}, mini_batch_ini={config.mini_batch_ini}, "
-          f"ini_chunk_size={config.ini_chunk_size}, n_colloc={config.n_colloc}, "
-          f"n_bc={config.n_bc}, n_data={config.n_data}")
-    print(f"Loss weighting: {'adaptive' if config.use_adaptive_lambda else 'fixed'}")
-    if config.use_adaptive_lambda:
-        print(f"Adaptive lambda: update_freq={config.lambda_update_freq}, alpha={config.lambda_alpha}")
-    if config.use_causal:
-        print(f"Causal PDE: n_causal={config.n_causal}, auto_epochs={config.auto_epochs}")
 
-
-def main():
-    args = parse_args()
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Device: {device}")
-    if args.ablation and args.pure_kan:
-        raise SystemExit("--ablation cannot be combined with --pure-kan")
-
-    datasets = ['threelayer', 'marmousi', 'overthrust'] if args.dataset == 'all' else [args.dataset]
-    for dataset in datasets:
-        print("\n" + "=" * 80)
-        print(f"Training dataset: {dataset}")
-        print("=" * 80)
-        config = config_from_args(args, dataset)
-        mode = 'KAN-PINN (pure)' if config.pure_kan else KAN_TEMPORAL_VARIANTS[config.temporal_mode]["name"]
-        print_run_config(config, mode)
-
-        if args.ablation:
-            run_ablation(config, device, resume=args.resume)
-        else:
-            run(config, device, resume=args.resume)
+    run(config, device, resume=args.resume)
 
 
 if __name__ == '__main__':

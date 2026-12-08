@@ -84,51 +84,37 @@ def main():
     print(f"Abs err ratio (t2/t1): {abs_err_mean[-1]/abs_err_mean[k_mid]:.2f}x")
 
     # 画诊断图
-    plt.rcParams.update({
-        "font.size": 12,
-        "axes.labelsize": 12,
-        "axes.titlesize": 13,
-        "legend.fontsize": 11,
-        "xtick.labelsize": 11,
-        "ytick.labelsize": 11,
-        "axes.linewidth": 0.9,
-    })
-
-    # Keep four panels because they jointly explain the numerator and
-    # denominator effects in the per-timestep relative L2 metric.
-    fig, axes = plt.subplots(2, 2, figsize=(12.8, 8.2))
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
 
     ax = axes[0, 0]
-    ax.plot(t_phys, rel_l2, color='#D55E00', linewidth=2.0)
-    ax.set_xlabel('Time (s)'); ax.set_ylabel('Rel $L_2$')
-    ax.set_title('Per-timestep relative error'); ax.grid(True, linestyle='--', alpha=0.35)
+    ax.plot(t_phys, rel_l2, 'r-', linewidth=1.5)
+    ax.set_xlabel('t (s)'); ax.set_ylabel('Rel L2')
+    ax.set_title('Per-Timestep Rel L2'); ax.grid(True, alpha=0.3)
 
     ax = axes[0, 1]
-    ax.plot(t_phys, ref_energy, color='#0072B2', linewidth=2.0, label=r'$\|p_{\mathrm{ref}}\|_2$')
-    ax.set_xlabel('Time (s)'); ax.set_ylabel('Reference $L_2$ norm')
-    ax.set_title('Reference wavefield energy'); ax.grid(True, linestyle='--', alpha=0.35)
+    ax.plot(t_phys, ref_energy, 'b-', linewidth=1.5, label='||p_ref||_2')
+    ax.set_xlabel('t (s)'); ax.set_ylabel('Reference L2 Norm')
+    ax.set_title('Reference Signal Energy Over Time'); ax.grid(True, alpha=0.3)
     ax.legend()
 
     ax = axes[1, 0]
-    ax.plot(t_phys, abs_err_mean, color='#009E73', linewidth=2.0, label='Mean |error|')
-    ax.plot(t_phys, abs_err_max, color='#CC79A7', linestyle='--', linewidth=1.6, label='Max |error|')
-    ax.set_xlabel('Time (s)'); ax.set_ylabel('Absolute error')
-    ax.set_title('Absolute error magnitude'); ax.grid(True, linestyle='--', alpha=0.35)
+    ax.plot(t_phys, abs_err_mean, 'g-', linewidth=1.5, label='Mean |err|')
+    ax.plot(t_phys, abs_err_max, 'r--', linewidth=1.2, alpha=0.7, label='Max |err|')
+    ax.set_xlabel('t (s)'); ax.set_ylabel('Absolute Error')
+    ax.set_title('Absolute Error Over Time'); ax.grid(True, alpha=0.3)
     ax.legend()
 
     ax = axes[1, 1]
-    ax.plot(t_phys, ref_max_amp, color='#0072B2', linewidth=2.0, label='Max $|p_{ref}|$')
+    ax.plot(t_phys, ref_max_amp, 'b-', linewidth=1.5, label='Max |p_ref|')
     ax2 = ax.twinx()
-    ax2.plot(t_phys, abs_err_max / (ref_max_amp + 1e-12), color='#D55E00', linewidth=1.8, label='Max error / Max ref')
-    ax.set_xlabel('Time (s)'); ax.set_ylabel('Max $|p_{ref}|$')
-    ax2.set_ylabel('Max error / Max ref')
-    ax.set_title('Signal amplitude vs. relative error scale'); ax.grid(True, linestyle='--', alpha=0.35)
+    ax2.plot(t_phys, abs_err_max / (ref_max_amp + 1e-12), 'r-', linewidth=1.2, label='MaxErr/MaxRef')
+    ax.set_xlabel('t (s)'); ax.set_ylabel('Max |p_ref|', color='b')
+    ax2.set_ylabel('MaxErr / MaxRef', color='r')
+    ax.set_title('Signal vs Error Amplitude'); ax.grid(True, alpha=0.3)
     ax.legend(loc='upper left'); ax2.legend(loc='upper right')
 
-    for ax in axes.ravel():
-        ax.spines['top'].set_visible(False)
-        ax.spines['right'].set_visible(False)
-    plt.tight_layout(w_pad=2.0, h_pad=1.8)
+    plt.suptitle('R5 KAN-ST-PINN Late-Time Error Diagnostic', fontsize=15, fontweight='bold')
+    plt.tight_layout()
 
     out_dir = './figures/paper'
     os.makedirs(out_dir, exist_ok=True)
